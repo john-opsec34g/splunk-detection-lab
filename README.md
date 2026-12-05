@@ -1,6 +1,6 @@
 # 📊 Splunk Cloud Detection Lab
 
-> Built by John Victory | Junior SOC Analyst
+> Built by John Victory | SOC Analyst in Training
 > GitHub: github.com/john-opsec34g
 
 ---
@@ -8,14 +8,20 @@
 ## Overview
 
 A hybrid Security Information and Event Management (SIEM) lab
-using Splunk Cloud to collect, monitor, and detect real attack
+using Splunk Cloud to collect, monitor, and detect attack
 activity simulated from a Kali Linux attack machine against a
 Windows 10 victim workstation.
 
-This lab demonstrates real SOC analyst skills — configuring
+This lab demonstrates core SOC analyst skills: configuring
 log ingestion, writing SPL detection queries, building
-dashboards, and investigating security events — using the
+dashboards, and investigating security events, using the
 same tools and workflows used in professional SOC environments.
+
+> **Note on queries:** Replace `index=wineventlog` with the index name
+> used in your own Splunk environment. Field names (`src_ip`, `user`,
+> etc.) depend on the Splunk Add-on for Windows version. If a field is
+> empty, check the fields sidebar for the raw name (for example,
+> `Source_Network_Address` instead of `src_ip`).
 
 ---
 
@@ -32,7 +38,7 @@ same tools and workflows used in professional SOC environments.
 │   │   - Real-time Alert Monitoring                  │   │
 │   │   - Event ID Analysis                           │   │
 │   └──────────────────┬──────────────────────────────┘   │
-└─────────────────────-│--────────────────────────────────┘
+└──────────────────────│──────────────────────────────────┘
                        │
                        │ Splunk Universal Forwarder
                        │ (forwards Windows Security,
@@ -74,6 +80,30 @@ same tools and workflows used in professional SOC environments.
 
 ---
 
+## Prerequisites: Windows Audit Policy
+
+Windows does not log several of the events used in this lab by
+default. These audit policies were enabled on the Windows 10 VM
+(run in an elevated Command Prompt):
+
+```cmd
+auditpol /set /subcategory:"Logon" /success:enable /failure:enable
+auditpol /set /subcategory:"User Account Management" /success:enable /failure:enable
+auditpol /set /subcategory:"Security Group Management" /success:enable /failure:enable
+auditpol /set /subcategory:"Filtering Platform Connection" /success:enable /failure:enable
+auditpol /set /subcategory:"Other Object Access Events" /success:enable /failure:enable
+```
+
+| Subcategory | Events it enables |
+|---|---|
+| Logon | 4624, 4625, 4648 |
+| User Account Management | 4720, 4740 |
+| Security Group Management | 4728, 4732, 4756 |
+| Filtering Platform Connection | 5152, 5156 |
+| Other Object Access Events | 4698 |
+
+---
+
 ## Attacks Simulated and Detected
 
 ---
@@ -81,30 +111,39 @@ same tools and workflows used in professional SOC environments.
 ### ATTACK 1 — Port Scan Detection
 **Tool used:** Nmap
 **MITRE Technique:** T1046 — Network Service Discovery
-**Event IDs Generated:** 4625, Windows Firewall logs
+**Event IDs Generated:** 5152 (packet blocked), 5156 (connection allowed) — Windows Filtering Platform
 
 **Attack command run on Kali:**
 ```bash
-nmap -sS -p 1-1000 192.168.43.x
+nmap -sS -p 1-1000 <victim-ip>
 ```
 
 **What this does:**
-Nmap sends SYN packets to 1000 ports on the Windows 10 VM
+Nmap sends SYN packets to 1000 ports on the Windows 10 VM,
 simulating an attacker scanning for open services before
 launching a targeted attack.
 
+**Why not Event 4625?**
+A port scan does not attempt authentication, so it does not
+produce failed-logon events. Port scans are visible at the
+network layer: the Windows Firewall logs each blocked (5152) or
+allowed (5156) connection attempt, provided the Filtering Platform
+audit policy is enabled (see Prerequisites).
+
 **SPL Detection Query:**
 ```
-index=* sourcetype=WinEventLog:Security EventCode=4625
-| stats count by src_ip, user
-| where count > 10
-| sort -count
-| rename src_ip as "Source IP", count as "Failed Attempts"
+index=wineventlog sourcetype="WinEventLog:Security" EventCode IN (5152, 5156) Direction=Inbound
+| bin _time span=1m
+| stats dc(Destination_Port) as unique_ports, count as attempts by _time, Source_Address
+| where unique_ports > 20
+| sort -unique_ports
+| rename Source_Address as "Source IP", unique_ports as "Unique Ports Probed", attempts as "Connection Attempts"
 ```
 
-**What to look for in results:**
-Your Kali IP appearing with high count of connection attempts
-across multiple ports in a short timeframe.
+**Detection logic:**
+One source IP touching more than 20 distinct destination ports
+within one minute is scanning behaviour. Normal clients connect
+to a handful of ports.
 
 **Screenshot:** [Add screenshot of Splunk results here]
 
@@ -112,10 +151,10 @@ across multiple ports in a short timeframe.
 
 ---
 
-### ATTACK 2 — LLMNR Poisoning Detection
+### ATTACK 2 — LLMNR/NBT-NS Poisoning
 **Tool used:** Responder
-**MITRE Technique:** T1557.001 — LLMNR/NBT-NS Poisoning
-**Event IDs Generated:** 4625, 4648
+**MITRE Technique:** T1557.001 — LLMNR/NBT-NS Poisoning and SMB Relay
+**Event IDs Relevant:** 5156 (outbound SMB connection from victim to attacker IP)
 
 **Attack command run on Kali:**
 ```bash
@@ -123,33 +162,53 @@ sudo responder -I eth0 -rdw
 ```
 
 **Trigger on Windows 10 VM:**
-Open File Explorer and type \\fileserver in address bar.
-Windows broadcasts an LLMNR request. Responder intercepts
-it and captures the NTLMv2 hash.
+Open File Explorer and type `\\fileserver` in the address bar.
+The name does not resolve via DNS, so Windows falls back to an
+LLMNR broadcast. Responder answers it, the victim attempts to
+authenticate over SMB, and Responder captures the NTLMv2 hash.
 
 **What this simulates:**
-A real attacker on the same network intercepting Windows
-broadcast traffic to steal password hashes without any
-direct interaction with the victim.
+An attacker on the same network intercepting name-resolution
+broadcasts to steal password hashes without any direct
+interaction with the victim.
 
-**SPL Detection Query:**
-```
-index=* sourcetype=WinEventLog:Security EventCode=4625
-| table _time, user, src_ip, host, LogonType
-| sort -_time
-| head 50
-```
+**Important limitation:**
+This attack is mostly visible on the attacker's side (Responder's
+console shows the captured hash). Failed-logon events (4625) are
+not reliably generated, so they are not a valid detection for this
+technique. The best victim-side signal in Security logs is the
+outbound SMB connection to an unexpected host.
 
-**Advanced correlation query:**
+**SPL Detection Query — Outbound SMB to unexpected hosts:**
 ```
-index=* sourcetype=WinEventLog:Security
-| where EventCode=4625 OR EventCode=4648
-| stats count by src_ip, EventCode
+index=wineventlog sourcetype="WinEventLog:Security" EventCode=5156 Direction=Outbound Destination_Port=445
+| stats count, earliest(_time) as first_seen, latest(_time) as last_seen by host, Destination_Address
+| convert ctime(first_seen) ctime(last_seen)
 | sort -count
 ```
 
+**Detection logic:**
+Workstations normally connect over SMB (port 445) to a small,
+known set of file servers and domain controllers. A workstation
+connecting to an IP outside that set, such as the Kali VM, is
+suspicious. In production, compare against an allowlist of known
+servers.
+
+**Optional additional telemetry:**
+Enable NTLM auditing (`Microsoft-Windows-NTLM/Operational`,
+Events 8001/8004) to log outgoing NTLM authentication to
+specific servers.
+
+**Mitigations:**
+- Disable LLMNR via Group Policy (Computer Configuration >
+  Administrative Templates > Network > DNS Client > Turn off
+  multicast name resolution)
+- Disable NetBIOS over TCP/IP on network adapters
+- Require SMB signing and use long, unique passwords (cracking
+  NTLMv2 hashes depends on password strength)
+
 **Screenshot:** [Add screenshot of Responder capturing hash]
-**Screenshot:** [Add screenshot of Splunk detecting the event]
+**Screenshot:** [Add screenshot of Splunk showing outbound SMB to the Kali IP]
 
 **Status:** ✅ Completed
 
@@ -157,37 +216,46 @@ index=* sourcetype=WinEventLog:Security
 
 ### ATTACK 3 — Brute Force Attack Detection
 **Tool used:** Hydra
-**MITRE Technique:** T1110 — Brute Force
-**Event IDs Generated:** 4625 (multiple), 4740 (account lockout)
+**MITRE Technique:** T1110.001 — Brute Force: Password Guessing
+**Event IDs Generated:** 4625 (multiple), 4740 (account lockout, if a lockout policy is set)
 
 **Attack command run on Kali:**
 ```bash
-hydra -l administrator -P /usr/share/wordlists/rockyou.txt smb://192.168.43.x
+hydra -l administrator -P /usr/share/wordlists/rockyou.txt smb://<victim-ip>
 ```
 
 **What this simulates:**
 An attacker attempting to guess the administrator password
-by rapidly trying thousands of common passwords. This is one
-of the most common real-world attack techniques.
+by rapidly trying many common passwords. This is one of the
+most common real-world attack techniques.
 
-**SPL Detection Query — Basic:**
+**SPL Detection Query — Rate-based (5-minute window):**
 ```
-index=* sourcetype=WinEventLog:Security EventCode=4625
-| stats count by src_ip
+index=wineventlog sourcetype="WinEventLog:Security" EventCode=4625
+| bin _time span=5m
+| stats count by _time, src_ip
 | where count > 10
 | sort -count
 | rename src_ip as "Attacker IP", count as "Failed Attempts"
 ```
 
-**SPL Detection Query — With Timeline:**
+**SPL Detection Query — Timeline:**
 ```
-index=* sourcetype=WinEventLog:Security EventCode=4625
+index=wineventlog sourcetype="WinEventLog:Security" EventCode=4625
 | timechart span=1m count by src_ip
 ```
 
-**SPL Detection Query — Account Lockout:**
+**SPL Detection Query — Successful logon after repeated failures (possible compromise):**
 ```
-index=* sourcetype=WinEventLog:Security EventCode=4740
+index=wineventlog sourcetype="WinEventLog:Security" EventCode IN (4625, 4624)
+| bin _time span=5m
+| stats count(eval(EventCode=4625)) as failures, count(eval(EventCode=4624)) as successes by _time, src_ip
+| where failures > 10 AND successes > 0
+```
+
+**SPL Detection Query — Account lockout:**
+```
+index=wineventlog sourcetype="WinEventLog:Security" EventCode=4740
 | table _time, TargetUserName, TargetDomainName, SubjectUserName
 | sort -_time
 ```
@@ -199,9 +267,9 @@ index=* sourcetype=WinEventLog:Security EventCode=4740
 
 ---
 
-### ATTACK 4 — New User Account Creation
-**Tool used:** Windows net user command
-**MITRE Technique:** T1136 — Create Account
+### ATTACK 4 — New User Account Creation (Simulated Post-Compromise Activity)
+**Tool used:** Windows `net user` command
+**MITRE Technique:** T1136.001 — Create Account: Local Account
 **Event IDs Generated:** 4720
 
 **Command run on Windows 10 VM:**
@@ -210,13 +278,15 @@ net user hacker Password123! /add
 ```
 
 **What this simulates:**
-An attacker who has gained initial access creating a backdoor
-account to maintain persistent access to the system even if
-their original access method is discovered and closed.
+An attacker who has already gained access creating a backdoor
+account to maintain persistence. The command was run directly
+on the victim VM to generate the telemetry, so this is a
+simulation of post-compromise activity rather than a remote
+attack.
 
 **SPL Detection Query:**
 ```
-index=* sourcetype=WinEventLog:Security EventCode=4720
+index=wineventlog sourcetype="WinEventLog:Security" EventCode=4720
 | table _time, TargetUserName, SubjectUserName, host
 | sort -_time
 ```
@@ -227,9 +297,9 @@ index=* sourcetype=WinEventLog:Security EventCode=4720
 
 ---
 
-### ATTACK 5 — Privilege Escalation Detection
-**Tool used:** Windows net localgroup command
-**MITRE Technique:** T1078.003 — Local Accounts
+### ATTACK 5 — Privilege Escalation via Group Membership (Simulated Post-Compromise Activity)
+**Tool used:** Windows `net localgroup` command
+**MITRE Technique:** T1098 — Account Manipulation
 **Event IDs Generated:** 4732
 
 **Command run on Windows 10 VM:**
@@ -238,22 +308,26 @@ net localgroup administrators hacker /add
 ```
 
 **What this simulates:**
-After creating a backdoor account an attacker elevates it to
-administrator level — giving themselves full control of the
-system. This is a classic privilege escalation technique.
+After creating a backdoor account, an attacker adds it to the
+local Administrators group to gain full control of the system.
+As with Attack 4, the command was run directly on the victim VM
+to generate telemetry.
 
 **SPL Detection Query:**
 ```
-index=* sourcetype=WinEventLog:Security EventCode=4732
-| table _time, TargetUserName, MemberName, host
+index=wineventlog sourcetype="WinEventLog:Security" EventCode=4732
+| table _time, TargetUserName, MemberSid, SubjectUserName, host
 | sort -_time
 ```
 
-**Correlation query — Account created then escalated:**
+> For local group changes, `TargetUserName` holds the **group name**
+> and the added member may appear as a SID (`MemberSid`) rather than
+> a name. Confirm the exact field names in your Splunk fields sidebar.
+
+**Correlation query — Account created, then escalated:**
 ```
-index=* sourcetype=WinEventLog:Security
-| where EventCode=4720 OR EventCode=4732
-| table _time, EventCode, TargetUserName, SubjectUserName
+index=wineventlog sourcetype="WinEventLog:Security" EventCode IN (4720, 4732)
+| table _time, EventCode, TargetUserName, SubjectUserName, host
 | sort _time
 ```
 
@@ -268,10 +342,10 @@ index=* sourcetype=WinEventLog:Security
 | Tactic | Technique | ID | Detected |
 |---|---|---|---|
 | Discovery | Network Service Discovery | T1046 | ✅ |
-| Credential Access | LLMNR/NBT-NS Poisoning | T1557.001 | ✅ |
-| Credential Access | Brute Force | T1110 | ✅ |
-| Persistence | Create Account | T1136 | ✅ |
-| Privilege Escalation | Local Accounts | T1078.003 | ✅ |
+| Credential Access | LLMNR/NBT-NS Poisoning and SMB Relay | T1557.001 | ⚠️ Indirect (network layer) |
+| Credential Access | Brute Force: Password Guessing | T1110.001 | ✅ |
+| Persistence | Create Account: Local Account | T1136.001 | ✅ |
+| Persistence / Privilege Escalation | Account Manipulation | T1098 | ✅ |
 
 ---
 
@@ -279,7 +353,7 @@ index=* sourcetype=WinEventLog:Security
 
 ### 1. Overall Security Event Distribution
 ```
-index=* sourcetype=WinEventLog:Security
+index=wineventlog sourcetype="WinEventLog:Security"
 | stats count by EventCode
 | sort -count
 | rename EventCode as "Event ID", count as "Total Count"
@@ -287,7 +361,7 @@ index=* sourcetype=WinEventLog:Security
 
 ### 2. Failed Login Summary
 ```
-index=* sourcetype=WinEventLog:Security EventCode=4625
+index=wineventlog sourcetype="WinEventLog:Security" EventCode=4625
 | stats count by src_ip, user, host
 | sort -count
 | head 20
@@ -295,31 +369,39 @@ index=* sourcetype=WinEventLog:Security EventCode=4625
 
 ### 3. Successful Logins After Multiple Failures
 ```
-index=* sourcetype=WinEventLog:Security
-| where EventCode=4625 OR EventCode=4624
-| stats count by src_ip, EventCode
-| sort src_ip, EventCode
+index=wineventlog sourcetype="WinEventLog:Security" EventCode IN (4625, 4624)
+| bin _time span=5m
+| stats count(eval(EventCode=4625)) as failures, count(eval(EventCode=4624)) as successes by _time, src_ip
+| where failures > 10 AND successes > 0
 ```
 
 ### 4. Timeline of All Security Events
 ```
-index=* sourcetype=WinEventLog:Security
+index=wineventlog sourcetype="WinEventLog:Security"
 | timechart span=5m count by EventCode
 ```
 
 ### 5. New Accounts and Privilege Changes
 ```
-index=* sourcetype=WinEventLog:Security
-| where EventCode IN (4720, 4732, 4728, 4756)
+index=wineventlog sourcetype="WinEventLog:Security" EventCode IN (4720, 4732, 4728, 4756)
 | table _time, EventCode, TargetUserName, SubjectUserName, host
 | sort -_time
 ```
+*(4728 and 4756 apply to domain/universal groups, so they are relevant in an Active Directory environment.)*
 
-### 6. Complete Security Alert Table
+### 6. Complete Security Alert Table (Security log)
 ```
-index=* sourcetype=WinEventLog:Security
-| where EventCode IN (4625, 4720, 4732, 4698, 7045, 4740, 4648)
+index=wineventlog sourcetype="WinEventLog:Security" EventCode IN (4625, 4720, 4732, 4698, 4740, 4648)
 | table _time, EventCode, user, src_ip, host
+| sort -_time
+```
+
+### 7. New Service Installed (System log)
+Event 7045 is written to the **System** log, not the Security log,
+so it needs its own sourcetype:
+```
+index=wineventlog sourcetype="WinEventLog:System" EventCode=7045
+| table _time, Service_Name, Service_File_Name, host
 | sort -_time
 ```
 
@@ -332,36 +414,31 @@ with four panels:
 
 **Panel 1 — Event ID Distribution**
 Bar chart showing count of each Windows Event ID
-Query:
 ```
-index=* sourcetype=WinEventLog:Security
+index=wineventlog sourcetype="WinEventLog:Security"
 | stats count by EventCode
 | sort -count
 ```
 
 **Panel 2 — Failed Login Attempts Over Time**
-Line chart showing brute force attack timeline
-Query:
+Line chart showing the brute force attack timeline
 ```
-index=* sourcetype=WinEventLog:Security EventCode=4625
-| timechart count by src_ip
+index=wineventlog sourcetype="WinEventLog:Security" EventCode=4625
+| timechart span=1m count by src_ip
 ```
 
 **Panel 3 — Security Alerts Table**
-Live table of all suspicious events
-Query:
+Table of suspicious events
 ```
-index=* sourcetype=WinEventLog:Security
-| where EventCode IN (4625, 4720, 4732, 4698, 7045)
+index=wineventlog sourcetype="WinEventLog:Security" EventCode IN (4625, 4720, 4732, 4698, 4740)
 | table _time, EventCode, user, src_ip, host
 | sort -_time
 ```
 
-**Panel 4 — Top Attacking IPs**
-Shows which IPs generated the most suspicious activity
-Query:
+**Panel 4 — Top Failed-Login Source IPs**
+Shows which IPs generated the most failed logons
 ```
-index=* sourcetype=WinEventLog:Security EventCode=4625
+index=wineventlog sourcetype="WinEventLog:Security" EventCode=4625
 | stats count by src_ip
 | sort -count
 | head 10
@@ -371,16 +448,40 @@ index=* sourcetype=WinEventLog:Security EventCode=4625
 
 ## Windows Event IDs Reference
 
-| Event ID | Description | Why It Matters |
-|---|---|---|
-| 4624 | Successful logon | Verify if expected |
-| 4625 | Failed logon | Brute force indicator |
-| 4648 | Logon with explicit credentials | Pass-the-hash indicator |
-| 4698 | Scheduled task created | Persistence indicator |
-| 4720 | User account created | Backdoor account indicator |
-| 4732 | User added to local group | Privilege escalation indicator |
-| 4740 | Account locked out | Brute force confirmation |
-| 7045 | New service installed | PsExec lateral movement |
+| Event ID | Log | Description | Why It Matters |
+|---|---|---|---|
+| 4624 | Security | Successful logon | Verify if expected; LogonType 3 or 9 with NTLM can indicate pass-the-hash |
+| 4625 | Security | Failed logon | Brute force indicator |
+| 4648 | Security | Logon with explicit credentials | Seen with runas and scheduled tasks; can indicate credential misuse or lateral movement |
+| 4698 | Security | Scheduled task created | Persistence indicator |
+| 4720 | Security | User account created | Backdoor account indicator |
+| 4732 | Security | Member added to local group | Privilege escalation indicator |
+| 4740 | Security | Account locked out | Brute force confirmation |
+| 5152 | Security | Packet blocked by Windows Filtering Platform | Port scan indicator |
+| 5156 | Security | Connection allowed by Windows Filtering Platform | Network connection visibility (scans, outbound SMB) |
+| 7045 | System | New service installed | PsExec-style lateral movement, persistence |
+
+---
+
+## Detection Gaps and Limitations
+
+- **Simulated post-compromise steps:** Attacks 4 and 5 were run
+  locally on the victim VM, so they validate detection logic but
+  do not prove an end-to-end attack chain.
+- **LLMNR poisoning:** Detection is indirect (outbound SMB to an
+  unexpected host). Strong prevention (disabling LLMNR, SMB
+  signing) matters more than detection here.
+- **Thresholds:** The values used (for example, 10 failures in
+  5 minutes, 20 ports in 1 minute) are starting points. In a
+  production environment they would be tuned against baseline
+  traffic to reduce false positives, such as users mistyping
+  passwords or vulnerability scanners.
+- **Saved searches only:** Queries are saved searches and
+  dashboard panels. Converting them to scheduled alerts with
+  severity and response actions is the next step.
+- **Trial environment:** The Splunk Cloud trial is time-limited,
+  so exported searches and dashboard definitions are kept in
+  this repository for reproducibility.
 
 ---
 
@@ -403,22 +504,31 @@ index=* sourcetype=WinEventLog:Security EventCode=4625
 ## Key Lessons Learned
 
 **1. Log volume matters**
-A single attack generates dozens of related events across
+A single attack generates many related events across
 multiple Event IDs. Real SOC work requires correlating
 multiple data points to understand the full picture.
 
 **2. Context is everything**
-A single failed login (Event 4625) is not an alert.
-47 failed logins from the same IP in 3 minutes is an alert.
-SPL queries must consider volume and frequency not just
+A single failed login (Event 4625) is not an alert, because
+people mistype passwords. A threshold such as 10 or more failures
+from one source IP within 5 minutes is worth alerting on.
+SPL queries must consider volume and frequency, not just
 the presence of an event.
+*(In this lab, Hydra produced [X] failed logons in [Y] minutes — fill in from your results.)*
 
 **3. Attackers chain techniques**
-The port scan came before the brute force. The new account
-came before the privilege escalation. Understanding attack
-chains helps write better detection logic.
+Reconnaissance (port scan) typically comes before credential
+attacks, and persistence (new account) before privilege
+escalation. Understanding attack chains helps write better
+detection logic.
 
-**4. Both SIEM platforms matter**
+**4. Detection depends on the right telemetry**
+Several events in this lab (5156, 4720, 4732) only appear after
+enabling the matching Windows audit policy, and some attacks
+(LLMNR poisoning) are barely visible from the victim's logs at
+all. A detection is only as good as the data feeding it.
+
+**5. Both SIEM platforms matter**
 This lab used Splunk. My Active Directory lab uses Microsoft
 Sentinel. Being comfortable in both platforms makes me
 tool-agnostic and ready for any SOC environment.
@@ -462,7 +572,7 @@ splunk-detection-lab/
 
 ## Author
 
-**John Victory** — Junior SOC Analyst in Training
+**John Victory** — SOC Analyst in Training
 Nigeria | Open to Remote Roles Globally
 
 Certifications: SC-200 | AZ-500 | SC-100 | AZ-900 |
@@ -477,5 +587,4 @@ LinkedIn: linkedin.com/in/john-victory
 
 All attacks documented in this repository were conducted
 in a private isolated lab environment using virtual machines
-for educational and defensive security purposes only.
-No real systems or organisations were involved.
+for educational 
